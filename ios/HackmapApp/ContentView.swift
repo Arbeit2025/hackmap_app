@@ -47,6 +47,7 @@ private let feedDefs: [FeedDef] = [
 ]
 
 private let eventListLimit = 300     // the list view shows at most this many rows
+private let countryDetailListLimit = 100  // per-country IP list cap inside the detail sheet
 private let autoRefreshInterval: UInt64 = 60_000_000_000  // auto-refresh while foregrounded (60 s, nanoseconds)
 private let userAgent = "hackmap-app/1.0 (iOS; Arbeit)"
 
@@ -331,6 +332,20 @@ struct FeedStatus: Identifiable {
     let count: Int
 }
 
+/// Snapshot of one country's events, taken at bubble-tap time.
+/// The sheet renders from this value-type copy, so a background
+/// auto-refresh replacing the model's events never mutates (or
+/// breaks) a sheet that is already open.
+struct CountryDetailSnapshot: Identifiable {
+    var id: String { code }
+    let code: String
+    let name: String
+    let total: Int
+    let typeCounts: [(String, Int)]
+    let sourceCounts: [(String, Int)]
+    let events: [AttackEvent]
+}
+
 func japaneseCountryName(_ code: String) -> String {
     if code.isEmpty { return "不明" }
     return Locale(identifier: "ja_JP").localizedString(forRegionCode: code) ?? code
@@ -586,6 +601,29 @@ final class HackmapViewModel: ObservableObject {
             .sorted { $0.count > $1.count }
     }
 
+    /// Builds a snapshot for the country detail sheet. Aggregates over
+    /// ALL events in memory (not the 300-row recent-events list), and
+    /// caps only the IP rows handed to the sheet at
+    /// countryDetailListLimit so huge countries stay light to render.
+    func countryDetail(code: String) -> CountryDetailSnapshot? {
+        let matched = events.filter { $0.countryCode == code }
+        guard let first = matched.first else { return nil }
+        var typeCounts: [String: Int] = [:]
+        var sourceCounts: [String: Int] = [:]
+        for ev in matched {
+            typeCounts[ev.type, default: 0] += 1
+            sourceCounts[ev.source, default: 0] += 1
+        }
+        return CountryDetailSnapshot(
+            code: code,
+            name: first.country,
+            total: matched.count,
+            typeCounts: typeCounts.sorted { $0.value > $1.value }.map { ($0.key, $0.value) },
+            sourceCounts: sourceCounts.sorted { $0.value > $1.value }.map { ($0.key, $0.value) },
+            events: Array(matched.prefix(countryDetailListLimit))
+        )
+    }
+
     func load() async {
         if isLoading { return }
         isLoading = true
@@ -694,7 +732,7 @@ struct ContentView: View {
             span: MKCoordinateSpan(latitudeDelta: 65, longitudeDelta: 110)
         )
     )
-    @State private var selectedCountry: String?
+    @State private var countryDetail: CountryDetailSnapshot?
     @State private var eventsExpanded = false
 
     // Site palette: dark navy #0b1020 / card #131a30 / accent red.
@@ -728,6 +766,11 @@ struct ContentView: View {
                 if Task.isCancelled { break }
                 await model.load()
             }
+        }
+        // Country detail sheet: opened from a map bubble tap, rendered
+        // from the tap-time snapshot (see CountryDetailSnapshot).
+        .sheet(item: $countryDetail) { detail in
+            CountryDetailView(detail: detail)
         }
     }
 
@@ -854,7 +897,7 @@ struct ContentView: View {
                 Annotation(japaneseCountryName(pin.code), coordinate: pin.coordinate) {
                     ZStack {
                         Circle()
-                            .fill(accent.opacity(selectedCountry == pin.code ? 0.95 : 0.65))
+                            .fill(accent.opacity(0.65))
                         Circle()
                             .strokeBorder(.white.opacity(0.7), lineWidth: 1)
                         Text(pin.count >= 1000
@@ -866,7 +909,7 @@ struct ContentView: View {
                     .frame(width: bubbleDiameter(count: pin.count),
                            height: bubbleDiameter(count: pin.count))
                     .onTapGesture {
-                        selectedCountry = pin.code
+                        countryDetail = model.countryDetail(code: pin.code)
                     }
                 }
             }
@@ -874,32 +917,13 @@ struct ContentView: View {
         .frame(height: 320)
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(alignment: .bottomLeading) {
-            if let code = selectedCountry,
-               let pin = pins.first(where: { $0.code == code }) {
-                HStack(spacing: 8) {
-                    Text("\(japaneseCountryName(code)) ・ \(pin.count)件")
-                        .font(.caption.bold())
-                        .foregroundStyle(.white)
-                    Button {
-                        selectedCountry = nil
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.white.opacity(0.8))
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(.black.opacity(0.6), in: Capsule())
+            Text("国別バブル \(pins.count) か国")
+                .font(.caption)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(.black.opacity(0.55), in: Capsule())
                 .padding(8)
-            } else {
-                Text("国別バブル \(pins.count) か国")
-                    .font(.caption)
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(.black.opacity(0.55), in: Capsule())
-                    .padding(8)
-            }
         }
     }
 
@@ -1047,6 +1071,137 @@ struct ContentView: View {
                     .foregroundStyle(.white)
             }
             .tint(secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(card, in: RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+// MARK: - Country detail sheet
+
+/// Detail sheet for one country, opened by tapping its map bubble.
+/// Renders entirely from the tap-time CountryDetailSnapshot, so an
+/// auto-refresh landing while the sheet is open cannot change or
+/// break what is on screen. Dismisses by swipe or the close button.
+struct CountryDetailView: View {
+    let detail: CountryDetailSnapshot
+    @Environment(\.dismiss) private var dismiss
+
+    private let background = Color(red: 0.043, green: 0.063, blue: 0.125)
+    private let card = Color(red: 0.075, green: 0.102, blue: 0.188)
+    private let accent = Color(red: 1.0, green: 0.365, blue: 0.365)
+    private let secondary = Color(white: 0.62)
+
+    var body: some View {
+        ZStack {
+            background.ignoresSafeArea()
+            ScrollView {
+                VStack(spacing: 16) {
+                    headerRow
+                    breakdownCard(title: "種別内訳", pairs: detail.typeCounts)
+                    breakdownCard(title: "データ源", pairs: detail.sourceCounts)
+                    ipListCard
+                }
+                .padding(16)
+            }
+        }
+        .presentationDragIndicator(.visible)
+    }
+
+    private var headerRow: some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(detail.name)
+                    .font(.title3.bold())
+                    .foregroundStyle(.white)
+                Text("\(detail.total)件")
+                    .font(.headline)
+                    .foregroundStyle(accent)
+            }
+            Spacer()
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("閉じる")
+        }
+    }
+
+    private func breakdownCard(title: String, pairs: [(String, Int)]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.subheadline.bold())
+                .foregroundStyle(.white)
+            if pairs.isEmpty {
+                Text("データなし")
+                    .font(.footnote)
+                    .foregroundStyle(secondary)
+            } else {
+                let maxValue = pairs.first?.1 ?? 1
+                ForEach(pairs, id: \.0) { pair in
+                    VStack(spacing: 3) {
+                        HStack {
+                            Text(pair.0)
+                                .font(.caption)
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            Spacer()
+                            Text("\(pair.1)")
+                                .font(.caption)
+                                .foregroundStyle(secondary)
+                        }
+                        GeometryReader { proxy in
+                            RoundedRectangle(cornerRadius: 3)
+                                .fill(accent)
+                                .frame(width: proxy.size.width * CGFloat(pair.1) / CGFloat(max(maxValue, 1)), height: 6)
+                        }
+                        .frame(height: 6)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(card, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var ipListCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("IP一覧")
+                .font(.subheadline.bold())
+                .foregroundStyle(.white)
+            Text(detail.total > countryDetailListLimit
+                 ? "先頭\(countryDetailListLimit)件／全\(detail.total)件"
+                 : "全\(detail.total)件")
+                .font(.caption)
+                .foregroundStyle(secondary)
+            ForEach(detail.events) { ev in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(ev.ip)
+                        .font(.system(.caption, design: .monospaced).bold())
+                        .foregroundStyle(.white)
+                    Text("\(ev.type) ・ \(ev.source)")
+                        .font(.caption2)
+                        .foregroundStyle(secondary)
+                    if !ev.detail.isEmpty {
+                        Text(ev.detail)
+                            .font(.caption2)
+                            .foregroundStyle(secondary)
+                    }
+                    if !ev.firstSeen.isEmpty {
+                        Text(ev.firstSeen)
+                            .font(.caption2)
+                            .foregroundStyle(secondary)
+                    }
+                }
+                Divider().background(Color.white.opacity(0.12))
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
