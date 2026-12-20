@@ -5,8 +5,9 @@
 //  Copyright © 2026 Arbeit. All rights reserved.
 //
 //  Native implementation: the app fetches the public threat feeds
-//  directly (no server of its own), resolves locations, and shows
-//  them on a MapKit map with statistics and an event list.
+//  directly (no server of its own), resolves each IP's country with a
+//  downloaded country-range database, and shows per-country bubbles
+//  on a MapKit map with statistics and an event list.
 //
 
 import SwiftUI
@@ -45,11 +46,269 @@ private let feedDefs: [FeedDef] = [
             typeName: "悪性IP（スコア評価）"),
 ]
 
-private let ipListSample = 32        // per-feed map sample, as in the web version
-private let displayLimit = 100       // max events kept after de-duplication
-private let geoLimit = 60            // max IPs resolved via the single-IP geo API
-private let geoConcurrency = 5       // parallel geo requests per chunk
+private let eventListLimit = 300     // the list view shows at most this many rows
 private let userAgent = "hackmap-app/1.0 (iOS; Arbeit)"
+
+// Country database: ip-location-db "user-country" IPv4 CSV (PDDL),
+// distributed via GitHub Releases. Downloaded on first launch and cached.
+private let countryDBURL = "https://github.com/sapics/ip-location-db/releases/download/latest/user-country-ipv4.csv"
+private let countryDBCacheName = "user-country-ipv4.csv"
+
+// MARK: - Country centroids (cca2 -> lat, lon)
+// Extracted from the public world-countries dataset
+// (mledoze/countries, dist/countries.csv: cca2 and latlng columns only).
+private let countryCentroids: [String: (Double, Double)] = [
+    "AD": (42.5, 1.5),
+    "AE": (24.0, 54.0),
+    "AF": (33.0, 65.0),
+    "AG": (17.05, -61.8),
+    "AI": (18.25, -63.17),
+    "AL": (41.0, 20.0),
+    "AM": (40.0, 45.0),
+    "AO": (-12.5, 18.5),
+    "AQ": (-90.0, 0.0),
+    "AR": (-34.0, -64.0),
+    "AS": (-14.33, -170.0),
+    "AT": (47.33, 13.33),
+    "AU": (-27.0, 133.0),
+    "AW": (12.5, -69.97),
+    "AX": (60.12, 19.9),
+    "AZ": (40.5, 47.5),
+    "BA": (44.0, 18.0),
+    "BB": (13.17, -59.53),
+    "BD": (24.0, 90.0),
+    "BE": (50.83, 4.0),
+    "BF": (13.0, -2.0),
+    "BG": (43.0, 25.0),
+    "BH": (26.0, 50.55),
+    "BI": (-3.5, 30.0),
+    "BJ": (9.5, 2.25),
+    "BL": (18.5, -63.42),
+    "BM": (32.33, -64.75),
+    "BN": (4.5, 114.67),
+    "BO": (-17.0, -65.0),
+    "BQ": (12.18, -68.25),
+    "BR": (-10.0, -55.0),
+    "BS": (24.25, -76.0),
+    "BT": (27.5, 90.5),
+    "BV": (-54.43, 3.4),
+    "BW": (-22.0, 24.0),
+    "BY": (53.0, 28.0),
+    "BZ": (17.25, -88.75),
+    "CA": (60.0, -95.0),
+    "CC": (-12.5, 96.83),
+    "CD": (0.0, 25.0),
+    "CF": (7.0, 21.0),
+    "CG": (-1.0, 15.0),
+    "CH": (47.0, 8.0),
+    "CI": (8.0, -5.0),
+    "CK": (-21.23, -159.77),
+    "CL": (-30.0, -71.0),
+    "CM": (6.0, 12.0),
+    "CN": (35.0, 105.0),
+    "CO": (4.0, -72.0),
+    "CR": (10.0, -84.0),
+    "CU": (21.5, -80.0),
+    "CV": (16.0, -24.0),
+    "CW": (12.12, -68.93),
+    "CX": (-10.5, 105.67),
+    "CY": (35.0, 33.0),
+    "CZ": (49.75, 15.5),
+    "DE": (51.0, 9.0),
+    "DJ": (11.5, 43.0),
+    "DK": (56.0, 10.0),
+    "DM": (15.42, -61.33),
+    "DO": (19.0, -70.67),
+    "DZ": (28.0, 3.0),
+    "EC": (-2.0, -77.5),
+    "EE": (59.0, 26.0),
+    "EG": (27.0, 30.0),
+    "EH": (24.5, -13.0),
+    "ER": (15.0, 39.0),
+    "ES": (40.0, -4.0),
+    "ET": (8.0, 38.0),
+    "FI": (64.0, 26.0),
+    "FJ": (-18.0, 175.0),
+    "FK": (-51.75, -59.0),
+    "FM": (6.92, 158.25),
+    "FO": (62.0, -7.0),
+    "FR": (46.0, 2.0),
+    "GA": (-1.0, 11.75),
+    "GB": (54.0, -2.0),
+    "GD": (12.12, -61.67),
+    "GE": (42.0, 43.5),
+    "GF": (4.0, -53.0),
+    "GG": (49.47, -2.58),
+    "GH": (8.0, -2.0),
+    "GI": (36.13, -5.35),
+    "GL": (72.0, -40.0),
+    "GM": (13.47, -16.57),
+    "GN": (11.0, -10.0),
+    "GP": (16.25, -61.58),
+    "GQ": (2.0, 10.0),
+    "GR": (39.0, 22.0),
+    "GS": (-54.5, -37.0),
+    "GT": (15.5, -90.25),
+    "GU": (13.47, 144.78),
+    "GW": (12.0, -15.0),
+    "GY": (5.0, -59.0),
+    "HK": (22.27, 114.19),
+    "HM": (-53.1, 72.52),
+    "HN": (15.0, -86.5),
+    "HR": (45.17, 15.5),
+    "HT": (19.0, -72.42),
+    "HU": (47.0, 20.0),
+    "ID": (-5.0, 120.0),
+    "IE": (53.0, -8.0),
+    "IL": (31.47, 35.13),
+    "IM": (54.25, -4.5),
+    "IN": (20.0, 77.0),
+    "IO": (-6.0, 71.5),
+    "IQ": (33.0, 44.0),
+    "IR": (32.0, 53.0),
+    "IS": (65.0, -18.0),
+    "IT": (42.83, 12.83),
+    "JE": (49.25, -2.17),
+    "JM": (18.25, -77.5),
+    "JO": (31.0, 36.0),
+    "JP": (36.0, 138.0),
+    "KE": (1.0, 38.0),
+    "KG": (41.0, 75.0),
+    "KH": (13.0, 105.0),
+    "KI": (1.42, 173.0),
+    "KM": (-12.17, 44.25),
+    "KN": (17.33, -62.75),
+    "KP": (40.0, 127.0),
+    "KR": (37.0, 127.5),
+    "KW": (29.5, 45.75),
+    "KY": (19.5, -80.5),
+    "KZ": (48.0, 68.0),
+    "LA": (18.0, 105.0),
+    "LB": (33.83, 35.83),
+    "LC": (13.88, -60.97),
+    "LI": (47.27, 9.53),
+    "LK": (7.0, 81.0),
+    "LR": (6.5, -9.5),
+    "LS": (-29.5, 28.5),
+    "LT": (56.0, 24.0),
+    "LU": (49.75, 6.17),
+    "LV": (57.0, 25.0),
+    "LY": (25.0, 17.0),
+    "MA": (32.0, -5.0),
+    "MC": (43.73, 7.4),
+    "MD": (47.0, 29.0),
+    "ME": (42.5, 19.3),
+    "MF": (18.08, -63.95),
+    "MG": (-20.0, 47.0),
+    "MH": (9.0, 168.0),
+    "MK": (41.83, 22.0),
+    "ML": (17.0, -4.0),
+    "MM": (22.0, 98.0),
+    "MN": (46.0, 105.0),
+    "MO": (22.17, 113.55),
+    "MP": (15.2, 145.75),
+    "MQ": (14.67, -61.0),
+    "MR": (20.0, -12.0),
+    "MS": (16.75, -62.2),
+    "MT": (35.83, 14.58),
+    "MU": (-20.28, 57.55),
+    "MV": (3.25, 73.0),
+    "MW": (-13.5, 34.0),
+    "MX": (23.0, -102.0),
+    "MY": (2.5, 112.5),
+    "MZ": (-18.25, 35.0),
+    "NA": (-22.0, 17.0),
+    "NC": (-21.5, 165.5),
+    "NE": (16.0, 8.0),
+    "NF": (-29.03, 167.95),
+    "NG": (10.0, 8.0),
+    "NI": (13.0, -85.0),
+    "NL": (52.5, 5.75),
+    "NO": (62.0, 10.0),
+    "NP": (28.0, 84.0),
+    "NR": (-0.53, 166.92),
+    "NU": (-19.03, -169.87),
+    "NZ": (-41.0, 174.0),
+    "OM": (21.0, 57.0),
+    "PA": (9.0, -80.0),
+    "PE": (-10.0, -76.0),
+    "PF": (-15.0, -140.0),
+    "PG": (-6.0, 147.0),
+    "PH": (13.0, 122.0),
+    "PK": (30.0, 70.0),
+    "PL": (52.0, 20.0),
+    "PM": (46.83, -56.33),
+    "PN": (-25.07, -130.1),
+    "PR": (18.25, -66.5),
+    "PS": (31.9, 35.2),
+    "PT": (39.5, -8.0),
+    "PW": (7.5, 134.5),
+    "PY": (-23.0, -58.0),
+    "QA": (25.5, 51.25),
+    "RE": (-21.15, 55.5),
+    "RO": (46.0, 25.0),
+    "RS": (44.0, 21.0),
+    "RU": (60.0, 100.0),
+    "RW": (-2.0, 30.0),
+    "SA": (25.0, 45.0),
+    "SB": (-8.0, 159.0),
+    "SC": (-4.58, 55.67),
+    "SD": (15.0, 30.0),
+    "SE": (62.0, 15.0),
+    "SG": (1.37, 103.8),
+    "SH": (-15.95, -5.72),
+    "SI": (46.12, 14.82),
+    "SJ": (78.0, 20.0),
+    "SK": (48.67, 19.5),
+    "SL": (8.5, -11.5),
+    "SM": (43.77, 12.42),
+    "SN": (14.0, -14.0),
+    "SO": (10.0, 49.0),
+    "SR": (4.0, -56.0),
+    "SS": (7.0, 30.0),
+    "ST": (1.0, 7.0),
+    "SV": (13.83, -88.92),
+    "SX": (18.03, -63.05),
+    "SY": (35.0, 38.0),
+    "SZ": (-26.5, 31.5),
+    "TC": (21.75, -71.58),
+    "TD": (15.0, 19.0),
+    "TF": (-49.25, 69.17),
+    "TG": (8.0, 1.17),
+    "TH": (15.0, 100.0),
+    "TJ": (39.0, 71.0),
+    "TK": (-9.0, -172.0),
+    "TL": (-8.83, 125.92),
+    "TM": (40.0, 60.0),
+    "TN": (34.0, 9.0),
+    "TO": (-20.0, -175.0),
+    "TR": (39.0, 35.0),
+    "TT": (11.0, -61.0),
+    "TV": (-8.0, 178.0),
+    "TW": (23.5, 121.0),
+    "TZ": (-6.0, 35.0),
+    "UA": (49.0, 32.0),
+    "UG": (1.0, 32.0),
+    "UM": (19.3, 166.63),
+    "US": (38.0, -97.0),
+    "UY": (-33.0, -56.0),
+    "UZ": (41.0, 64.0),
+    "VA": (41.9, 12.45),
+    "VC": (13.25, -61.2),
+    "VE": (8.0, -66.0),
+    "VG": (18.43, -64.62),
+    "VI": (18.35, -64.93),
+    "VN": (16.17, 107.83),
+    "VU": (-16.0, 167.0),
+    "WF": (-13.3, -176.2),
+    "WS": (-13.58, -172.33),
+    "XK": (42.67, 21.17),
+    "YE": (15.0, 48.0),
+    "YT": (-12.83, 45.17),
+    "ZA": (-29.0, 24.0),
+    "ZM": (-15.0, 30.0),
+    "ZW": (-20.0, 30.0),
+]
 
 // MARK: - Models
 
@@ -62,13 +321,6 @@ struct AttackEvent: Identifiable {
     let firstSeen: String
     var country: String = "不明"
     var countryCode: String = ""
-    var latitude: Double?
-    var longitude: Double?
-
-    var coordinate: CLLocationCoordinate2D? {
-        guard let latitude, let longitude else { return nil }
-        return CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
-    }
 }
 
 struct FeedStatus: Identifiable {
@@ -78,11 +330,9 @@ struct FeedStatus: Identifiable {
     let count: Int
 }
 
-private struct GeoInfo {
-    let country: String
-    let countryCode: String
-    let latitude: Double
-    let longitude: Double
+func japaneseCountryName(_ code: String) -> String {
+    if code.isEmpty { return "不明" }
+    return Locale(identifier: "ja_JP").localizedString(forRegionCode: code) ?? code
 }
 
 // MARK: - IP validation (global addresses only, mirroring the web version)
@@ -100,36 +350,32 @@ private func parseIPv4(_ value: String) -> [Int]? {
     return bytes
 }
 
+private func ipv4ToUInt32(_ value: String) -> UInt32? {
+    guard let b = parseIPv4(value) else { return nil }
+    return (UInt32(b[0]) << 24) | (UInt32(b[1]) << 16) | (UInt32(b[2]) << 8) | UInt32(b[3])
+}
+
 private func isGlobalIPv4(_ b: [Int]) -> Bool {
-    let a = b[0], second = b[1]
+    let a = b[0], second = b[1], third = b[2]
     if a == 0 || a == 10 || a == 127 || a >= 224 { return false }
     if a == 100 && (64...127).contains(second) { return false }        // CGNAT shared space
     if a == 169 && second == 254 { return false }                      // link local
     if a == 172 && (16...31).contains(second) { return false }         // private
-    if a == 192 && second == 0 { return false }                        // IETF reserved / TEST-NET-1 area
     if a == 192 && second == 168 { return false }                      // private
+    if a == 192 && second == 0 && (third == 0 || third == 2) { return false }
     if a == 198 && (second == 18 || second == 19) { return false }     // benchmarking
-    if a == 198 && second == 51 { return false }                       // TEST-NET-2 (198.51.100.0/24 approximated by /16 check on 2nd octet is too broad; refined below)
-    if a == 203 && second == 0 { return false }                        // TEST-NET-3 area (203.0.113.0/24)
+    if a == 198 && second == 51 && third == 100 { return false }       // TEST-NET-2
+    if a == 203 && second == 0 && third == 113 { return false }        // TEST-NET-3
     return true
 }
 
 private func validGlobalIP(_ raw: String) -> String? {
     let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if let bytes = parseIPv4(value) {
-        // Refine documentation ranges precisely: 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24
-        if bytes[0] == 192 && bytes[1] == 0 && bytes[2] != 0 && bytes[2] != 2 { return value }
-        if bytes[0] == 192 && bytes[1] == 0 && bytes[2] == 2 { return nil }
-        if bytes[0] == 198 && bytes[1] == 51 {
-            return bytes[2] == 100 ? nil : value
-        }
-        if bytes[0] == 203 && bytes[1] == 0 {
-            return bytes[2] == 113 ? nil : value
-        }
-        if bytes[0] == 198 && (bytes[1] == 18 || bytes[1] == 19) { return nil }
         return isGlobalIPv4(bytes) ? value : nil
     }
     // Minimal IPv6 handling: hex groups and ':' only, excluding well-known non-global prefixes.
+    // (The country database below is IPv4-only, so IPv6 events stay country-unknown.)
     if value.contains(":") {
         let lower = value.lowercased()
         if lower == "::1" || lower == "::" { return nil }
@@ -146,7 +392,7 @@ private func validGlobalIP(_ raw: String) -> String? {
     return nil
 }
 
-// MARK: - Parsers (ported from the web version's Unit 2)
+// MARK: - Parsers (ported from the web version's Unit 2; full data, no sampling)
 
 private func parseFeodoCSV(_ text: String) -> [AttackEvent] {
     let bodyLines = text.split(separator: "\n", omittingEmptySubsequences: false)
@@ -183,24 +429,87 @@ private func parseFeodoCSV(_ text: String) -> [AttackEvent] {
 }
 
 private func parseIPList(_ text: String, source: String, typeName: String) -> (events: [AttackEvent], total: Int) {
-    var ips: [String] = []
+    var events: [AttackEvent] = []
     var seen = Set<String>()
     for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
         if let ip = validGlobalIP(String(line)), !seen.contains(ip) {
             seen.insert(ip)
-            ips.append(ip)
+            events.append(AttackEvent(ip: ip, source: source, type: typeName, detail: "", firstSeen: ""))
         }
     }
-    let total = ips.count
-    var sampled = ips
-    if total > ipListSample {
-        let step = Double(total) / Double(ipListSample)
-        sampled = (0..<ipListSample).map { ips[Int(Double($0) * step)] }
+    return (events, events.count)
+}
+
+// MARK: - Country database (download + cache + binary search)
+
+struct CountryDB {
+    let starts: [UInt32]
+    let ends: [UInt32]
+    let codes: [String]
+
+    func countryCode(forIP ip: String) -> String? {
+        guard let value = ipv4ToUInt32(ip) else { return nil }
+        var lo = 0
+        var hi = starts.count - 1
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            if value < starts[mid] {
+                hi = mid - 1
+            } else if value > ends[mid] {
+                lo = mid + 1
+            } else {
+                return codes[mid]
+            }
+        }
+        return nil
     }
-    let events = sampled.map {
-        AttackEvent(ip: $0, source: source, type: typeName, detail: "", firstSeen: "")
+
+    static func parse(csv: String) -> CountryDB? {
+        var starts: [UInt32] = []
+        var ends: [UInt32] = []
+        var codes: [String] = []
+        starts.reserveCapacity(320_000)
+        ends.reserveCapacity(320_000)
+        codes.reserveCapacity(320_000)
+        for line in csv.split(separator: "\n", omittingEmptySubsequences: true) {
+            let parts = line.split(separator: ",", omittingEmptySubsequences: false)
+            guard parts.count == 3,
+                  let s = ipv4ToUInt32(String(parts[0])),
+                  let e = ipv4ToUInt32(String(parts[1])) else { continue }
+            starts.append(s)
+            ends.append(e)
+            codes.append(String(parts[2]).trimmingCharacters(in: .whitespaces))
+        }
+        guard starts.count > 1000 else { return nil }
+        return CountryDB(starts: starts, ends: ends, codes: codes)
     }
-    return (events, total)
+}
+
+private func loadCountryDB() async -> (db: CountryDB?, source: String) {
+    let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+    let cacheURL = caches?.appendingPathComponent(countryDBCacheName)
+    if let cacheURL, let data = try? Data(contentsOf: cacheURL), data.count > 1_000_000 {
+        let text = String(decoding: data, as: UTF8.self)
+        if let db = await Task.detached(priority: .userInitiated) { CountryDB.parse(csv: text) }.value {
+            return (db, "キャッシュ")
+        }
+    }
+    guard let url = URL(string: countryDBURL) else { return (nil, "取得失敗") }
+    var request = URLRequest(url: url)
+    request.timeoutInterval = 60
+    request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+    guard let (data, response) = try? await URLSession.shared.data(for: request),
+          (response as? HTTPURLResponse)?.statusCode == 200 else {
+        return (nil, "取得失敗")
+    }
+    if let cacheURL {
+        try? data.write(to: cacheURL, options: .atomic)
+    }
+    let text = String(decoding: data, as: UTF8.self)
+    if let db = await Task.detached(priority: .userInitiated) { CountryDB.parse(csv: text) }.value {
+        return (db, "ダウンロード")
+    }
+    return (nil, "取得失敗")
 }
 
 // MARK: - Networking
@@ -217,36 +526,6 @@ private func fetchText(_ urlString: String) async throws -> String {
     return String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
 }
 
-private struct IPWhoResponse: Decodable {
-    let success: Bool?
-    let country: String?
-    let latitude: Double?
-    let longitude: Double?
-
-    enum CodingKeys: String, CodingKey {
-        case success, country, latitude, longitude
-        case countryCode = "country_code"
-    }
-    let countryCode: String?
-}
-
-private func fetchGeo(ip: String) async -> GeoInfo? {
-    guard let url = URL(string: "https://ipwho.is/\(ip)") else { return nil }
-    var request = URLRequest(url: url)
-    request.timeoutInterval = 15
-    request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-    guard let (data, response) = try? await URLSession.shared.data(for: request),
-          (response as? HTTPURLResponse)?.statusCode == 200,
-          let decoded = try? JSONDecoder().decode(IPWhoResponse.self, from: data),
-          decoded.success == true,
-          let lat = decoded.latitude, let lon = decoded.longitude else {
-        return nil
-    }
-    return GeoInfo(country: decoded.country ?? "不明",
-                   countryCode: decoded.countryCode ?? "",
-                   latitude: lat, longitude: lon)
-}
-
 // MARK: - View model (collection logic ported from the web version's Unit 4)
 
 @MainActor
@@ -257,6 +536,7 @@ final class HackmapViewModel: ObservableObject {
     @Published var fetchedAt: String = ""
     @Published var isLoading = false
     @Published var hasLoaded = false
+    @Published var countryDBSource: String = ""
 
     var allFailed: Bool {
         hasLoaded && !feedStatuses.isEmpty && feedStatuses.allSatisfy { !$0.ok }
@@ -274,12 +554,25 @@ final class HackmapViewModel: ObservableObject {
         return counts.sorted { $0.value > $1.value }.prefix(10).map { ($0.key, $0.value) }
     }
 
+    /// Per-country totals for the map bubbles (only countries with a centroid).
+    var countryBubbles: [(code: String, count: Int)] {
+        var counts: [String: Int] = [:]
+        for ev in events where !ev.countryCode.isEmpty {
+            counts[ev.countryCode, default: 0] += 1
+        }
+        return counts
+            .filter { countryCentroids[$0.key] != nil }
+            .map { (code: $0.key, count: $0.value) }
+            .sorted { $0.count > $1.count }
+    }
+
     func load() async {
         if isLoading { return }
         isLoading = true
         defer { isLoading = false }
 
-        // Fetch all feeds in parallel; each feed fails independently.
+        async let dbResult = loadCountryDB()
+
         struct Outcome {
             let def: FeedDef
             let ok: Bool
@@ -309,6 +602,7 @@ final class HackmapViewModel: ObservableObject {
 
         // Assemble in the defined feed order so de-duplication keeps
         // the earliest (most detailed) feed's entry, as on the web.
+        // Full data: no sampling and no display cap at this stage.
         var merged: [AttackEvent] = []
         var seen = Set<String>()
         var statuses: [FeedStatus] = []
@@ -322,34 +616,15 @@ final class HackmapViewModel: ObservableObject {
                 merged.append(ev)
             }
         }
-        merged = Array(merged.prefix(displayLimit))
 
-        // Geo resolution: single-IP https API, chunked parallelism.
-        if !merged.isEmpty {
-            let targets = Array(merged.prefix(geoLimit))
-            var geoByIP: [String: GeoInfo] = [:]
-            var index = 0
-            while index < targets.count {
-                let chunk = Array(targets[index..<min(index + geoConcurrency, targets.count)])
-                let chunkResults: [(String, GeoInfo?)] = await withTaskGroup(of: (String, GeoInfo?).self) { group in
-                    for ev in chunk {
-                        group.addTask { (ev.ip, await fetchGeo(ip: ev.ip)) }
-                    }
-                    var pairs: [(String, GeoInfo?)] = []
-                    for await pair in group { pairs.append(pair) }
-                    return pairs
-                }
-                for (ip, geo) in chunkResults {
-                    if let geo { geoByIP[ip] = geo }
-                }
-                index += geoConcurrency
-            }
+        // Country resolution from the local range database (no per-IP API calls).
+        let (db, source) = await dbResult
+        countryDBSource = source
+        if let db {
             for i in merged.indices {
-                if let geo = geoByIP[merged[i].ip] {
-                    merged[i].country = geo.country
-                    merged[i].countryCode = geo.countryCode
-                    merged[i].latitude = geo.latitude
-                    merged[i].longitude = geo.longitude
+                if let code = db.countryCode(forIP: merged[i].ip) {
+                    merged[i].countryCode = code
+                    merged[i].country = japaneseCountryName(code)
                 }
             }
         }
@@ -374,6 +649,7 @@ struct ContentView: View {
             span: MKCoordinateSpan(latitudeDelta: 65, longitudeDelta: 110)
         )
     )
+    @State private var selectedCountry: String?
 
     // Site palette: dark navy #0b1020 / card #131a30 / accent red.
     private let background = Color(red: 0.043, green: 0.063, blue: 0.125)
@@ -476,8 +752,8 @@ struct ContentView: View {
             VStack(spacing: 16) {
                 mapCard
                 statsRow
-                rankingCard(title: "国別ランキング（表示分）", pairs: model.countryRanking)
-                rankingCard(title: "種別内訳（表示分）", pairs: model.typeBreakdown)
+                rankingCard(title: "国別ランキング", pairs: model.countryRanking)
+                rankingCard(title: "種別内訳", pairs: model.typeBreakdown)
                 feedsCard
                 eventsCard
             }
@@ -485,40 +761,83 @@ struct ContentView: View {
         }
     }
 
-    private struct MapPin: Identifiable {
-        let id: String
-        let ip: String
+    private func bubbleDiameter(count: Int) -> CGFloat {
+        // Log scale so a few huge countries do not swallow the map.
+        let scaled = 18.0 + log10(Double(count) + 1.0) * 13.0
+        return CGFloat(min(58.0, scaled))
+    }
+
+    private struct BubblePin: Identifiable {
+        var id: String { code }
+        let code: String
+        let count: Int
         let coordinate: CLLocationCoordinate2D
     }
 
     private var mapCard: some View {
-        let pins: [MapPin] = model.events.compactMap { ev in
-            guard let coordinate = ev.coordinate else { return nil }
-            return MapPin(id: ev.ip, ip: ev.ip, coordinate: coordinate)
+        let pins: [BubblePin] = model.countryBubbles.compactMap { bubble in
+            guard let centroid = countryCentroids[bubble.code] else { return nil }
+            return BubblePin(code: bubble.code, count: bubble.count,
+                             coordinate: CLLocationCoordinate2D(latitude: centroid.0, longitude: centroid.1))
         }
         return Map(position: $cameraPosition) {
             ForEach(pins) { pin in
-                Marker(pin.ip, systemImage: "circle.fill", coordinate: pin.coordinate)
-                    .tint(.orange)
+                Annotation(japaneseCountryName(pin.code), coordinate: pin.coordinate) {
+                    ZStack {
+                        Circle()
+                            .fill(accent.opacity(selectedCountry == pin.code ? 0.95 : 0.65))
+                        Circle()
+                            .strokeBorder(.white.opacity(0.7), lineWidth: 1)
+                        Text(pin.count >= 1000
+                             ? String(format: "%.1fk", Double(pin.count) / 1000.0)
+                             : "\(pin.count)")
+                            .font(.caption2.bold())
+                            .foregroundStyle(.white)
+                    }
+                    .frame(width: bubbleDiameter(count: pin.count),
+                           height: bubbleDiameter(count: pin.count))
+                    .onTapGesture {
+                        selectedCountry = pin.code
+                    }
+                }
             }
         }
         .frame(height: 320)
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(alignment: .bottomLeading) {
-            Text("地図に表示中 \(pins.count) 件")
-                .font(.caption)
-                .foregroundStyle(.white)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(.black.opacity(0.55), in: Capsule())
+            if let code = selectedCountry,
+               let pin = pins.first(where: { $0.code == code }) {
+                HStack(spacing: 8) {
+                    Text("\(japaneseCountryName(code)) ・ \(pin.count)件")
+                        .font(.caption.bold())
+                        .foregroundStyle(.white)
+                    Button {
+                        selectedCountry = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.white.opacity(0.8))
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.black.opacity(0.6), in: Capsule())
                 .padding(8)
+            } else {
+                Text("国別バブル \(pins.count) か国")
+                    .font(.caption)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(.black.opacity(0.55), in: Capsule())
+                    .padding(8)
+            }
         }
     }
 
     private var statsRow: some View {
         HStack(spacing: 12) {
             statCard(title: "観測総数（全フィード）", value: "\(model.observedTotal)")
-            statCard(title: "表示中", value: "\(model.events.count)")
+            statCard(title: "集計件数（重複除き）", value: "\(model.events.count)")
             statCard(title: "最終取得", value: model.fetchedAt.isEmpty ? "-" : model.fetchedAt)
         }
     }
@@ -596,6 +915,17 @@ struct ContentView: View {
                         .foregroundStyle(secondary)
                 }
             }
+            HStack(spacing: 8) {
+                Image(systemName: model.countryDBSource == "取得失敗" ? "xmark.circle.fill" : "checkmark.circle.fill")
+                    .foregroundStyle(model.countryDBSource == "取得失敗" ? accent : Color.green)
+                Text("国別IPデータベース")
+                    .font(.caption)
+                    .foregroundStyle(.white)
+                Spacer()
+                Text(model.countryDBSource)
+                    .font(.caption)
+                    .foregroundStyle(secondary)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
@@ -603,11 +933,14 @@ struct ContentView: View {
     }
 
     private var eventsCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("直近イベント")
+        let shown = Array(model.events.prefix(eventListLimit))
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(model.events.count > eventListLimit
+                 ? "直近イベント（先頭\(eventListLimit)件／全\(model.events.count)件）"
+                 : "直近イベント（全\(model.events.count)件）")
                 .font(.subheadline.bold())
                 .foregroundStyle(.white)
-            ForEach(model.events) { ev in
+            ForEach(shown) { ev in
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {
                         Text(ev.ip)
