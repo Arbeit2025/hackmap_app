@@ -695,6 +695,7 @@ struct ContentView: View {
         )
     )
     @State private var selectedCountry: String?
+    @State private var eventsExpanded = false
 
     // Site palette: dark navy #0b1020 / card #131a30 / accent red.
     private let background = Color(red: 0.043, green: 0.063, blue: 0.125)
@@ -743,12 +744,18 @@ struct ContentView: View {
             }
             // Reload icon stays frameless (no circular background/border)
             // per the user's decision; the plain icon itself is the button.
+            // .buttonStyle(.plain) is required: with the default style,
+            // current iOS renders a filled circular (glass) button
+            // background around the icon, which build 2 showed on device.
             Button {
                 Task { await model.load() }
             } label: {
                 Image(systemName: "arrow.clockwise")
                     .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .disabled(model.isLoading)
             .accessibilityLabel("再読み込み")
         }
@@ -898,7 +905,7 @@ struct ContentView: View {
 
     private var statsRow: some View {
         HStack(spacing: 12) {
-            statCard(title: "観測総数（全フィード）", value: "\(model.observedTotal)")
+            statCard(title: "観測総数", value: "\(model.observedTotal)")
         }
     }
 
@@ -995,38 +1002,51 @@ struct ContentView: View {
     private var eventsCard: some View {
         let shown = Array(model.events.prefix(eventListLimit))
         return VStack(alignment: .leading, spacing: 10) {
-            Text(model.events.count > eventListLimit
-                 ? "直近イベント（先頭\(eventListLimit)件／全\(model.events.count)件）"
-                 : "直近イベント（全\(model.events.count)件）")
-                .font(.subheadline.bold())
-                .foregroundStyle(.white)
-            ForEach(shown) { ev in
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack {
-                        Text(ev.ip)
-                            .font(.system(.caption, design: .monospaced).bold())
-                            .foregroundStyle(.white)
-                        Spacer()
-                        Text(ev.country)
-                            .font(.caption)
-                            .foregroundStyle(secondary)
-                    }
-                    Text("\(ev.type) ・ \(ev.source)")
-                        .font(.caption2)
+            // Collapsed by default (user request): only the heading shows
+            // until tapped; the count note sits at the top of the expanded
+            // area instead of cluttering the heading.
+            DisclosureGroup(isExpanded: $eventsExpanded) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(model.events.count > eventListLimit
+                         ? "先頭\(eventListLimit)件／全\(model.events.count)件"
+                         : "全\(model.events.count)件")
+                        .font(.caption)
                         .foregroundStyle(secondary)
-                    if !ev.detail.isEmpty {
-                        Text(ev.detail)
-                            .font(.caption2)
-                            .foregroundStyle(secondary)
-                    }
-                    if !ev.firstSeen.isEmpty {
-                        Text(ev.firstSeen)
-                            .font(.caption2)
-                            .foregroundStyle(secondary)
+                        .padding(.top, 6)
+                    ForEach(shown) { ev in
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Text(ev.ip)
+                                    .font(.system(.caption, design: .monospaced).bold())
+                                    .foregroundStyle(.white)
+                                Spacer()
+                                Text(ev.country)
+                                    .font(.caption)
+                                    .foregroundStyle(secondary)
+                            }
+                            Text("\(ev.type) ・ \(ev.source)")
+                                .font(.caption2)
+                                .foregroundStyle(secondary)
+                            if !ev.detail.isEmpty {
+                                Text(ev.detail)
+                                    .font(.caption2)
+                                    .foregroundStyle(secondary)
+                            }
+                            if !ev.firstSeen.isEmpty {
+                                Text(ev.firstSeen)
+                                    .font(.caption2)
+                                    .foregroundStyle(secondary)
+                            }
+                        }
+                        Divider().background(Color.white.opacity(0.12))
                     }
                 }
-                Divider().background(Color.white.opacity(0.12))
+            } label: {
+                Text("直近イベント")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(.white)
             }
+            .tint(secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
