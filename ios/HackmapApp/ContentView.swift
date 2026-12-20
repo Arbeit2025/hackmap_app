@@ -480,10 +480,6 @@ struct ContentView: View {
                 rankingCard(title: "種別内訳（表示分）", pairs: model.typeBreakdown)
                 feedsCard
                 eventsCard
-                Text("位置情報は概算です。表示は公開フィードの集計で、正確性はデータ源に依存します。")
-                    .font(.caption2)
-                    .foregroundStyle(secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(16)
         }
