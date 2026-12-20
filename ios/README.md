@@ -13,12 +13,5 @@ SwiftUI + WKWebView の iPhone 専用アプリです。
 - `HackmapApp.swift`：エントリポイント
 - `ContentView.swift`：ヘッダー（タイトル＋リロード）、読み込み中表示、失敗時の再試行画面
 - `WebView.swift`：WKWebView ラッパーと読み込み状態の管理
-- `Assets.xcassets`：AppIcon（1024 universal、ビルド時に生成）、AccentColor、LaunchBackground
+- `Assets.xcassets`：AppIcon（1024 universal、レーダー画面風デザイン）、AccentColor、LaunchBackground
 
-## アイコン生成
-
-```sh
-python3 tools/generate_icon.py   # リポジトリルートで実行、Pillow が必要
-```
-
-Codemagic のビルドでは最初のステップで自動実行されます。
