@@ -741,6 +741,8 @@ struct ContentView: View {
             if model.isLoading {
                 ProgressView().tint(.white)
             }
+            // Reload icon stays frameless (no circular background/border)
+            // per the user's decision; the plain icon itself is the button.
             Button {
                 Task { await model.load() }
             } label: {
@@ -897,8 +899,6 @@ struct ContentView: View {
     private var statsRow: some View {
         HStack(spacing: 12) {
             statCard(title: "観測総数（全フィード）", value: "\(model.observedTotal)")
-            statCard(title: "集計件数（重複除き）", value: "\(model.events.count)")
-            statCard(title: "最終取得", value: model.fetchedAt.isEmpty ? "-" : model.fetchedAt)
         }
     }
 
