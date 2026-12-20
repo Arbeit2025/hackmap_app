@@ -11,11 +11,13 @@ SwiftUI ネイティブの iPhone 専用アプリです。自前サーバーは�
 ## 構成
 
 - `HackmapApp.swift`：エントリポイント
-- `ContentView.swift`：画面一式とデータ取得ロジック（フィード定義／パーサ／ジオ解決／集計／MapKit 地図／統計・ランキング・イベント一覧／フィード状態／読み込み中・全滅時エラー画面）
+- `ContentView.swift`：画面一式とデータ取得ロジック（フィード定義／パーサ／国別IPデータベース照合／集計／MapKit の国別バブル地図／統計・ランキング・イベント一覧／フィード状態／読み込み中・全滅時エラー画面）
   - 更新は画面右上のリロードボタン（アイコンのみ、読み込み中は無効化＋インジケータ表示）。初回は自動読み込み
 - `Assets.xcassets`：AppIcon（1024 universal、レーダー画面風デザイン）、AccentColor、LaunchBackground
 
 ## データ取得
 
-- フィード4件（abuse.ch Feodo Tracker CSV／blocklist.de／Emerging Threats Compromised IPs／CINS Army List）を取得し、IPリスト系は等間隔サンプリング（32件/フィード）、重複排除、表示上限100件
-- ジオ解決は ipwho.is（https、単件）を同時5件までの並列で最大60件まで
+- フィード4件（abuse.ch Feodo Tracker CSV／blocklist.de／Emerging Threats Compromised IPs／CINS Army List）を全件取得し、フィード内重複とフィード間重複を除いて全件集計する（サンプリングや件数上限はしない）
+- IP→国の判定は ip-location-db の user-country IPv4 CSV（PDDL、GitHub Releases の latest）を初回起動時にダウンロードして端末内にキャッシュし、IPレンジの二分探索で照合する。IPv6 のイベントは国不明として扱う
+- 地図は国別バブル（国の代表座標に件数に応じた円、タップで国名と件数）。代表座標は公開データセット mledoze/countries の cca2 と latlng のみを抜いた小さい表を同梱
+- イベント一覧は先頭300件まで表示し、総件数を併記する
