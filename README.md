@@ -14,6 +14,6 @@ hackmap の iOS アプリ版です。公開中の hackmap 本体を WKWebView �
 ## ビルド
 
 - 署名付きビルドと内部 TestFlight への提出は Codemagic（`codemagic.yaml` の `ios-internal-testflight` ワークフロー）で行う。GitHub Actions は使わない
-- アプリアイコンはビルド生成物として `tools/generate_icon.py` がビルド時に生成する（リポジトリには生成スクリプトのみを置く）
+- アプリアイコンはレーダー画面風デザイン（C案）を 1024×1024 PNG で `ios/HackmapApp/Assets.xcassets/AppIcon.appiconset/icon-1024.png` に配置する（角丸は付けない。iOS 側でマスクされる）
 
 © 2026 Arbeit
