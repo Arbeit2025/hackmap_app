@@ -47,6 +47,7 @@ private let feedDefs: [FeedDef] = [
 ]
 
 private let eventListLimit = 300     // the list view shows at most this many rows
+private let autoRefreshInterval: UInt64 = 60_000_000_000  // auto-refresh while foregrounded (60 s, nanoseconds)
 private let userAgent = "hackmap-app/1.0 (iOS; Arbeit)"
 
 // Country database: ip-location-db "user-country" IPv4 CSV (PDDL),
@@ -538,6 +539,25 @@ final class HackmapViewModel: ObservableObject {
     @Published var hasLoaded = false
     @Published var countryDBSource: String = ""
 
+    // The parsed country database is kept in memory after the first load,
+    // so auto-refreshes only re-fetch the feeds and never re-download or
+    // re-parse the (roughly 9.5 MB) database file. The on-disk cache in
+    // loadCountryDB() still applies across app launches.
+    private var cachedCountryDB: CountryDB?
+    private var countryDBResolved = false
+
+    // When the last load() attempt finished. Feed data itself is never
+    // cached (in memory only), so a cold app launch always fetches fresh;
+    // this timestamp only decides whether returning from the background
+    // should fetch immediately or can wait for the next timer tick.
+    private var lastLoadFinishedAt: Date?
+
+    /// True when the last completed fetch is at least 60 seconds old.
+    var isStale: Bool {
+        guard let lastLoadFinishedAt else { return true }
+        return Date().timeIntervalSince(lastLoadFinishedAt) >= 60
+    }
+
     var allFailed: Bool {
         hasLoaded && !feedStatuses.isEmpty && feedStatuses.allSatisfy { !$0.ok }
     }
@@ -569,9 +589,15 @@ final class HackmapViewModel: ObservableObject {
     func load() async {
         if isLoading { return }
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            isLoading = false
+            lastLoadFinishedAt = Date()
+        }
 
-        async let dbResult = loadCountryDB()
+        // Country DB is fetched at most once per app run (see cachedCountryDB);
+        // on auto-refreshes only the feeds below are re-fetched.
+        let dbHandle: Task<(db: CountryDB?, source: String), Never>? =
+            countryDBResolved ? nil : Task { await loadCountryDB() }
 
         struct Outcome {
             let def: FeedDef
@@ -618,8 +644,18 @@ final class HackmapViewModel: ObservableObject {
         }
 
         // Country resolution from the local range database (no per-IP API calls).
-        let (db, source) = await dbResult
-        countryDBSource = source
+        let db: CountryDB?
+        if let dbHandle {
+            let result = await dbHandle.value
+            cachedCountryDB = result.db
+            countryDBSource = result.source
+            // Only a successful load is final for this app run; a failed
+            // download is retried on the next refresh.
+            countryDBResolved = result.db != nil
+            db = result.db
+        } else {
+            db = cachedCountryDB
+        }
         if let db {
             for i in merged.indices {
                 if let code = db.countryCode(forIP: merged[i].ip) {
@@ -627,6 +663,14 @@ final class HackmapViewModel: ObservableObject {
                     merged[i].country = japaneseCountryName(code)
                 }
             }
+        }
+
+        // If a refresh fails on every feed while previous data is on screen,
+        // keep showing that data and only update the feed status card.
+        let anyFeedOK = statuses.contains { $0.ok }
+        if hasLoaded && !events.isEmpty && !anyFeedOK {
+            feedStatuses = statuses
+            return
         }
 
         events = merged
@@ -643,6 +687,7 @@ final class HackmapViewModel: ObservableObject {
 
 struct ContentView: View {
     @StateObject private var model = HackmapViewModel()
+    @Environment(\.scenePhase) private var scenePhase
     @State private var cameraPosition: MapCameraPosition = .region(
         MKCoordinateRegion(
             center: CLLocationCoordinate2D(latitude: 25, longitude: 10),
@@ -665,8 +710,23 @@ struct ContentView: View {
                 content
             }
         }
-        .task {
-            if !model.hasLoaded { await model.load() }
+        // Initial load, then auto-refresh every 60 seconds while the app is
+        // in the foreground. The task is keyed to scenePhase: it is cancelled
+        // when the view disappears and does not run while the app is in the
+        // background; it restarts when the app becomes active again.
+        // Feed data is kept in memory only (never cached to disk), so a cold
+        // launch always fetches fresh. When returning from the background,
+        // data whose last fetch is 60+ seconds old is refreshed immediately
+        // instead of waiting for the next timer tick.
+        // During a refresh the previous data stays on screen (see load()).
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            if !model.hasLoaded || model.isStale { await model.load() }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: autoRefreshInterval)
+                if Task.isCancelled { break }
+                await model.load()
+            }
         }
     }
 
