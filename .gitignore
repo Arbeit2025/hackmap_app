@@ -2,5 +2,4 @@ build/
 DerivedData/
 *.xcuserstate
 xcuserdata/
-ios/HackmapApp/Assets.xcassets/AppIcon.appiconset/icon-1024.png
 .DS_Store
