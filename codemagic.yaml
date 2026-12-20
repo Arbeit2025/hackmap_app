@@ -63,3 +63,67 @@ workflows:
         auth: integration
         submit_to_testflight: true
         submit_to_app_store: false
+  ios-app-store:
+    name: App Store (manual, Mac M2)
+    instance_type: mac_mini_m2
+    max_build_duration: 35
+    integrations:
+      app_store_connect: Internal TestFlight
+    environment:
+      xcode: '27.1'
+      ios_signing:
+        distribution_type: app_store
+        bundle_identifier: com.arbeit.hackmap
+      vars:
+        BUNDLE_ID: com.arbeit.hackmap
+        APPLE_ID: '6849748110'
+        APP_VERSION: '1.0'
+        MIN_BUILD: '2'
+        APP_SCHEME: HackmapApp
+    scripts:
+      - name: Verify the app icon is present
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          test -s "ios/$APP_SCHEME/Assets.xcassets/AppIcon.appiconset/icon-1024.png"
+      - name: Prepare the App Store signed archive
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          rm -rf build/verified
+          sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
+          [[ "$sdk" =~ ^27([.][0-9]+)*$ ]] || { echo "Unexpected iPhoneOS SDK: $sdk"; exit 1; }
+          latest="$(app-store-connect get-latest-testflight-build-number --pre-release-version "$APP_VERSION" "$APPLE_ID")"
+          [[ "$latest" =~ ^[0-9]{1,8}$ ]] || { echo "Could not determine the prior TestFlight build number."; exit 1; }
+          number="$((10#$latest + 1))"
+          if (( number < MIN_BUILD )); then number="$MIN_BUILD"; fi
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          xcode-project use-profiles --archive-method app-store \
+            --export-options-plist "$work/ExportOptions.plist" \
+            --custom-export-options='{"testFlightInternalTestingOnly":false,"manageAppVersionAndBuildNumber":false,"destination":"export"}'
+          [[ "$(plutil -extract testFlightInternalTestingOnly raw "$work/ExportOptions.plist")" = false ]]
+          [[ "$(plutil -extract manageAppVersionAndBuildNumber raw "$work/ExportOptions.plist")" = false ]]
+          xcodebuild archive \
+            -project "ios/$APP_SCHEME.xcodeproj" -scheme "$APP_SCHEME" -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$work/App.xcarchive" \
+            "MARKETING_VERSION=$APP_VERSION" "CURRENT_PROJECT_VERSION=$number"
+          xcodebuild -exportArchive -archivePath "$work/App.xcarchive" \
+            -exportOptionsPlist "$work/ExportOptions.plist" -exportPath "$work/export"
+          shopt -s nullglob
+          ipas=("$work/export/"*.ipa)
+          [[ "${#ipas[@]}" = 1 ]]
+          unzip -q "${ipas[0]}" -d "$work/unpacked"
+          signed="$work/unpacked/Payload/$APP_SCHEME.app"
+          [[ "$(plutil -extract CFBundleIdentifier raw "$signed/Info.plist")" = "$BUNDLE_ID" ]]
+          [[ "$(plutil -extract CFBundleShortVersionString raw "$signed/Info.plist")" = "$APP_VERSION" ]]
+          [[ "$(plutil -extract CFBundleVersion raw "$signed/Info.plist")" = "$number" ]]
+          mkdir -p build/verified
+          cp "${ipas[0]}" "build/verified/$APP_SCHEME-$number.ipa"
+    artifacts:
+      - build/verified/*.ipa
+    publishing:
+      app_store_connect:
+        auth: integration
+        submit_to_testflight: true
+        submit_to_app_store: false
