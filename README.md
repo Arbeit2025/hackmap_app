@@ -1,4 +1,4 @@
-# hackmap_app
+# hackmap
 
 hackmap の iOS アプリ版です。公開フィードをアプリが直接取得して表示する、サーバーを持たない iPhone 専用の SwiftUI ネイティブアプリです。
 
