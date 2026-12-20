@@ -16,12 +16,10 @@ workflows:
         MIN_BUILD: '1'
         APP_SCHEME: HackmapApp
     scripts:
-      - name: Generate the app icon
+      - name: Verify the app icon is present
         script: |
           set -euo pipefail
           cd "$CM_BUILD_DIR"
-          python3 -m pip install --quiet pillow
-          python3 tools/generate_icon.py
           test -s "ios/$APP_SCHEME/Assets.xcassets/AppIcon.appiconset/icon-1024.png"
       - name: Prepare the internal-only signed archive
         script: |
