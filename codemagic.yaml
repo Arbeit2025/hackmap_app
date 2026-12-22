@@ -134,4 +134,4 @@ workflows:
         submit_to_testflight: false
         submit_to_app_store: true
         cancel_previous_submissions: false
-        release_type: MANUAL
+        release_type: AFTER_APPROVAL
