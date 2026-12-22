@@ -21,6 +21,7 @@ private struct FeedDef {
     let url: String
     let isFeodoCSV: Bool
     let typeName: String
+    var hasEventTimestamps: Bool { isFeodoCSV || id == "blocklist_de" }
 }
 
 private let feedDefs: [FeedDef] = [
@@ -31,7 +32,7 @@ private let feedDefs: [FeedDef] = [
             typeName: "ボットネットC2"),
     FeedDef(id: "blocklist_de",
             name: "blocklist.de",
-            url: "https://lists.blocklist.de/lists/all.txt",
+            url: "https://lists.blocklist.de/lists/dnsbl/all.list",
             isFeodoCSV: false,
             typeName: "攻撃元IP（報告ベース）"),
     FeedDef(id: "et_compromised",
@@ -46,6 +47,7 @@ private let feedDefs: [FeedDef] = [
             typeName: "悪性IP（スコア評価）"),
 ]
 
+private let eventWindow: TimeInterval = 48 * 60 * 60
 private let eventListLimit = 300     // the list view shows at most this many rows
 private let countryDetailListLimit = 100  // per-country IP list cap inside the detail sheet
 private let autoRefreshInterval: UInt64 = 60_000_000_000  // auto-refresh while foregrounded (60 s, nanoseconds)
@@ -320,7 +322,11 @@ struct AttackEvent: Identifiable {
     let source: String
     let type: String
     let detail: String
-    let firstSeen: String
+    let observedAt: Date
+    var firstSeen: String {
+        observedAt.ISO8601Format().replacingOccurrences(of: "T", with: " ")
+            .replacingOccurrences(of: "Z", with: " UTC")
+    }
     var country: String = "不明"
     var countryCode: String = ""
 }
@@ -334,16 +340,29 @@ struct FeedStatus: Identifiable {
 
 /// Snapshot of one country's events, taken at bubble-tap time.
 /// The sheet renders from this value-type copy, so a background
-/// auto-refresh replacing the model's events never mutates (or
-/// breaks) a sheet that is already open.
+/// auto-refresh replacing the model's events never mutates a sheet that
+/// is already open; timestamps outside the 48-hour window expire.
 struct CountryDetailSnapshot: Identifiable {
     var id: String { code }
     let code: String
     let name: String
-    let total: Int
-    let typeCounts: [(String, Int)]
-    let sourceCounts: [(String, Int)]
-    let events: [AttackEvent]
+    let allEvents: [AttackEvent]
+
+    var total: Int { allEvents.count }
+    var typeCounts: [(String, Int)] { counts(by: \.type) }
+    var sourceCounts: [(String, Int)] { counts(by: \.source) }
+    var events: [AttackEvent] { Array(allEvents.prefix(countryDetailListLimit)) }
+
+    private func counts(by keyPath: KeyPath<AttackEvent, String>) -> [(String, Int)] {
+        var totals: [String: Int] = [:]
+        for event in allEvents { totals[event[keyPath: keyPath], default: 0] += 1 }
+        return totals.sorted { $0.value > $1.value }.map { ($0.key, $0.value) }
+    }
+
+    func recent(at now: Date) -> CountryDetailSnapshot {
+        CountryDetailSnapshot(code: code, name: name,
+                              allEvents: recentEvents(allEvents, at: now))
+    }
 }
 
 func japaneseCountryName(_ code: String) -> String {
@@ -410,50 +429,87 @@ private func validGlobalIP(_ raw: String) -> String? {
 
 // MARK: - Parsers (ported from the web version's Unit 2; full data, no sampling)
 
+/// Timestamp comparisons use a rolling 48-hour UTC window, not calendar days.
+private func isRecent(_ date: Date, at now: Date) -> Bool {
+    date <= now && date >= now.addingTimeInterval(-eventWindow)
+}
+
+private func recentEvents(_ events: [AttackEvent], at now: Date) -> [AttackEvent] {
+    events.filter { isRecent($0.observedAt, at: now) }
+}
+
+/// One record per IP; newest timestamp wins, with existing feed order breaking ties.
+private func newestFirst(_ events: [AttackEvent]) -> [AttackEvent] {
+    var byIP: [String: AttackEvent] = [:]
+    for event in events {
+        if let previous = byIP[event.ip], previous.observedAt >= event.observedAt { continue }
+        byIP[event.ip] = event
+    }
+    return byIP.values.sorted {
+        if $0.observedAt != $1.observedAt { return $0.observedAt > $1.observedAt }
+        return $0.ip < $1.ip
+    }
+}
+
 private func parseFeodoCSV(_ text: String) -> [AttackEvent] {
-    let bodyLines = text.split(separator: "\n", omittingEmptySubsequences: false)
-        .map(String.init)
+    let bodyLines = text.components(separatedBy: .newlines)
         .filter { !$0.hasPrefix("#") && !$0.trimmingCharacters(in: .whitespaces).isEmpty }
     guard let headerLine = bodyLines.first else { return [] }
-    let header = headerLine.split(separator: ",", omittingEmptySubsequences: false)
-        .map { $0.trimmingCharacters(in: .whitespaces) }
+    // Feodo quotes its header and values (IP/port/time/malware contain no commas).
+    let trimCharacters = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\""))
+    func columns(_ line: String) -> [String] {
+        line.split(separator: ",", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: trimCharacters) }
+    }
+    let header = columns(headerLine)
     func column(_ name: String) -> Int? { header.firstIndex(of: name) }
-    guard let ipIdx = column("dst_ip") else { return [] }
+    guard let ipIdx = column("dst_ip"), let firstSeenIdx = column("first_seen_utc") else { return [] }
     let malwareIdx = column("malware")
     let portIdx = column("dst_port")
-    let firstSeenIdx = column("first_seen_utc")
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = TimeZone(secondsFromGMT: 0)
+    formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    formatter.isLenient = false
 
     var events: [AttackEvent] = []
     for line in bodyLines.dropFirst() {
-        let cols = line.split(separator: ",", omittingEmptySubsequences: false)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-        guard cols.count > ipIdx, let ip = validGlobalIP(cols[ipIdx]) else { continue }
+        let cols = columns(line)
+        guard cols.count > max(ipIdx, firstSeenIdx),
+              let ip = validGlobalIP(cols[ipIdx]),
+              let observedAt = formatter.date(from: cols[firstSeenIdx]),
+              formatter.string(from: observedAt) == cols[firstSeenIdx] else { continue }
         var detail = ""
         if let i = malwareIdx, cols.count > i { detail = cols[i] }
         if let i = portIdx, cols.count > i, !cols[i].isEmpty {
             detail = detail.isEmpty ? "port \(cols[i])" : "\(detail) (port \(cols[i]))"
         }
-        events.append(AttackEvent(
-            ip: ip,
-            source: "abuse.ch Feodo Tracker",
-            type: "ボットネットC2",
-            detail: detail,
-            firstSeen: (firstSeenIdx != nil && cols.count > firstSeenIdx!) ? cols[firstSeenIdx!] : ""
-        ))
+        events.append(AttackEvent(ip: ip, source: "abuse.ch Feodo Tracker",
+                                  type: "ボットネットC2", detail: detail, observedAt: observedAt))
     }
     return events
 }
 
-private func parseIPList(_ text: String, source: String, typeName: String) -> (events: [AttackEvent], total: Int) {
+/// blocklist.de publishes per-IP Last-Attack Unix timestamps in its official
+/// rbldnsd all.list zone. The plain all.txt list does not carry event times.
+/// See https://www.blocklist.de/en/rbldns.html and /en/export.html.
+private func parseBlocklistZone(_ text: String, source: String, typeName: String) -> [AttackEvent] {
     var events: [AttackEvent] = []
-    var seen = Set<String>()
-    for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
-        if let ip = validGlobalIP(String(line)), !seen.contains(ip) {
-            seen.insert(ip)
-            events.append(AttackEvent(ip: ip, source: source, type: typeName, detail: "", firstSeen: ""))
-        }
+    for line in text.split(whereSeparator: { $0.isNewline }) {
+        // Ignore DNS metadata/defaults and entries without an exact time.
+        guard let colon = line.firstIndex(of: ":"),
+              let rawIP = validGlobalIP(String(line[..<colon])),
+              let marker = line.range(of: "Last-Attack: "),
+              marker.lowerBound > colon else { continue }
+        let tail = line[marker.upperBound...]
+        let seconds = tail.prefix(while: { $0.isASCII && $0.isNumber })
+        guard !seconds.isEmpty, let unix = Int64(seconds), unix > 0,
+              seconds.count <= 10, tail.dropFirst(seconds.count).first == ")" else { continue }
+        let observedAt = Date(timeIntervalSince1970: TimeInterval(unix))
+        events.append(AttackEvent(ip: rawIP, source: source, type: typeName,
+                                  detail: "", observedAt: observedAt))
     }
-    return (events, events.count)
+    return events
 }
 
 // MARK: - Country database (download + cache + binary search)
@@ -566,6 +622,17 @@ final class HackmapViewModel: ObservableObject {
     // this timestamp only decides whether returning from the background
     // should fetch immediately or can wait for the next timer tick.
     private var lastLoadFinishedAt: Date?
+    private var timestampsByFeed: [String: [Date]] = [:]
+
+    func pruneExpired(at now: Date) {
+        events = recentEvents(events, at: now)
+        timestampsByFeed = timestampsByFeed.mapValues { $0.filter { isRecent($0, at: now) } }
+        observedTotal = timestampsByFeed.values.reduce(0) { $0 + $1.count }
+        feedStatuses = feedStatuses.map { status in
+            FeedStatus(name: status.name, ok: status.ok,
+                       count: status.ok ? (timestampsByFeed[status.name]?.count ?? 0) : 0)
+        }
+    }
 
     /// True when the last completed fetch is at least 60 seconds old.
     var isStale: Bool {
@@ -574,7 +641,10 @@ final class HackmapViewModel: ObservableObject {
     }
 
     var allFailed: Bool {
-        hasLoaded && !feedStatuses.isEmpty && feedStatuses.allSatisfy { !$0.ok }
+        let dated = feedStatuses.filter { status in
+            feedDefs.contains { $0.name == status.name && $0.hasEventTimestamps }
+        }
+        return hasLoaded && !dated.isEmpty && dated.allSatisfy { !$0.ok }
     }
 
     var countryRanking: [(String, Int)] {
@@ -608,24 +678,14 @@ final class HackmapViewModel: ObservableObject {
     func countryDetail(code: String) -> CountryDetailSnapshot? {
         let matched = events.filter { $0.countryCode == code }
         guard let first = matched.first else { return nil }
-        var typeCounts: [String: Int] = [:]
-        var sourceCounts: [String: Int] = [:]
-        for ev in matched {
-            typeCounts[ev.type, default: 0] += 1
-            sourceCounts[ev.source, default: 0] += 1
-        }
-        return CountryDetailSnapshot(
-            code: code,
-            name: first.country,
-            total: matched.count,
-            typeCounts: typeCounts.sorted { $0.value > $1.value }.map { ($0.key, $0.value) },
-            sourceCounts: sourceCounts.sorted { $0.value > $1.value }.map { ($0.key, $0.value) },
-            events: Array(matched.prefix(countryDetailListLimit))
-        )
+        let snapshot = CountryDetailSnapshot(code: code, name: first.country, allEvents: matched)
+            .recent(at: Date())
+        return snapshot.total > 0 ? snapshot : nil
     }
 
     func load() async {
         if isLoading { return }
+        pruneExpired(at: Date())
         isLoading = true
         defer {
             isLoading = false
@@ -641,21 +701,25 @@ final class HackmapViewModel: ObservableObject {
             let def: FeedDef
             let ok: Bool
             let events: [AttackEvent]
-            let total: Int
         }
         let outcomes: [Outcome] = await withTaskGroup(of: Outcome.self) { group in
             for def in feedDefs {
                 group.addTask {
                     do {
                         let text = try await fetchText(def.url)
+                        let parsed: [AttackEvent]
                         if def.isFeodoCSV {
-                            let evs = parseFeodoCSV(text)
-                            return Outcome(def: def, ok: true, events: evs, total: evs.count)
+                            parsed = parseFeodoCSV(text)
+                        } else if def.id == "blocklist_de" {
+                            parsed = parseBlocklistZone(text, source: def.name, typeName: def.typeName)
+                        } else {
+                            // A successful fetch is not evidence of a recent event.
+                            // These two feeds expose IPs without observation times.
+                            parsed = []
                         }
-                        let parsed = parseIPList(text, source: def.name, typeName: def.typeName)
-                        return Outcome(def: def, ok: true, events: parsed.events, total: parsed.total)
+                        return Outcome(def: def, ok: true, events: parsed)
                     } catch {
-                        return Outcome(def: def, ok: false, events: [], total: 0)
+                        return Outcome(def: def, ok: false, events: [])
                     }
                 }
             }
@@ -664,22 +728,19 @@ final class HackmapViewModel: ObservableObject {
             return collected
         }
 
-        // Assemble in the defined feed order so de-duplication keeps
-        // the earliest (most detailed) feed's entry, as on the web.
-        // Full data: no sampling and no display cap at this stage.
-        var merged: [AttackEvent] = []
-        var seen = Set<String>()
+        // Filter before de-duplication so an old duplicate cannot hide a new one.
+        let now = Date()
+        var candidates: [AttackEvent] = []
+        var timestamps: [String: [Date]] = [:]
         var statuses: [FeedStatus] = []
-        var totalSum = 0
         for def in feedDefs {
             guard let outcome = outcomes.first(where: { $0.def.id == def.id }) else { continue }
-            statuses.append(FeedStatus(name: def.name, ok: outcome.ok, count: outcome.total))
-            totalSum += outcome.total
-            for ev in outcome.events where !seen.contains(ev.ip) {
-                seen.insert(ev.ip)
-                merged.append(ev)
-            }
+            let recent = newestFirst(recentEvents(outcome.events, at: now))
+            timestamps[def.name] = recent.map(\.observedAt)
+            statuses.append(FeedStatus(name: def.name, ok: outcome.ok, count: recent.count))
+            candidates.append(contentsOf: recent)
         }
+        var merged = newestFirst(candidates)
 
         // Country resolution from the local range database (no per-IP API calls).
         let db: CountryDB?
@@ -705,15 +766,20 @@ final class HackmapViewModel: ObservableObject {
 
         // If a refresh fails on every feed while previous data is on screen,
         // keep showing that data and only update the feed status card.
-        let anyFeedOK = statuses.contains { $0.ok }
+        let anyFeedOK = statuses.contains {
+            status in
+            status.ok && feedDefs.contains { $0.name == status.name && $0.hasEventTimestamps }
+        }
         if hasLoaded && !events.isEmpty && !anyFeedOK {
             feedStatuses = statuses
+            pruneExpired(at: Date())
             return
         }
 
         events = merged
         feedStatuses = statuses
-        observedTotal = totalSum
+        timestampsByFeed = timestamps
+        pruneExpired(at: Date())
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
         fetchedAt = formatter.string(from: Date())
@@ -760,6 +826,7 @@ struct ContentView: View {
         // During a refresh the previous data stays on screen (see load()).
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
+            model.pruneExpired(at: Date())
             if !model.hasLoaded || model.isStale { await model.load() }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: autoRefreshInterval)
@@ -770,7 +837,9 @@ struct ContentView: View {
         // Country detail sheet: opened from a map bubble tap, rendered
         // from the tap-time snapshot (see CountryDetailSnapshot).
         .sheet(item: $countryDetail) { detail in
-            CountryDetailView(detail: detail)
+            TimelineView(.periodic(from: .now, by: 60)) { context in
+                CountryDetailView(detail: detail.recent(at: context.date))
+            }
         }
     }
 
@@ -1001,7 +1070,10 @@ struct ContentView: View {
                         .foregroundStyle(.white)
                         .lineLimit(2)
                     Spacer()
-                    Text(feed.ok ? "\(feed.count)件" : "取得失敗")
+                    Text(feed.ok
+                         ? (feedDefs.contains(where: { $0.name == feed.name && !$0.hasEventTimestamps })
+                            ? "時刻なし（対象外）" : "\(feed.count)件")
+                         : "取得失敗")
                         .font(.caption)
                         .foregroundStyle(secondary)
                 }
@@ -1082,8 +1154,9 @@ struct ContentView: View {
 
 /// Detail sheet for one country, opened by tapping its map bubble.
 /// Renders entirely from the tap-time CountryDetailSnapshot, so an
-/// auto-refresh landing while the sheet is open cannot change or
-/// break what is on screen. Dismisses by swipe or the close button.
+/// auto-refresh landing while the sheet is open cannot replace its
+/// contents; only events that age out of the 48-hour window are removed.
+/// Dismisses by swipe or the close button.
 struct CountryDetailView: View {
     let detail: CountryDetailSnapshot
     @Environment(\.dismiss) private var dismiss
@@ -1212,3 +1285,4 @@ struct CountryDetailView: View {
 #Preview {
     ContentView()
 }
+
