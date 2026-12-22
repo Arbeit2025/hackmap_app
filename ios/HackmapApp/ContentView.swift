@@ -323,9 +323,11 @@ struct AttackEvent: Identifiable {
     let type: String
     let detail: String
     let observedAt: Date
+    var isAppObserved: Bool = false
     var firstSeen: String {
-        observedAt.ISO8601Format().replacingOccurrences(of: "T", with: " ")
+        let timestamp = observedAt.ISO8601Format().replacingOccurrences(of: "T", with: " ")
             .replacingOccurrences(of: "Z", with: " UTC")
+        return isAppObserved ? "アプリ観測: \(timestamp)" : timestamp
     }
     var country: String = "不明"
     var countryCode: String = ""
@@ -438,11 +440,15 @@ private func recentEvents(_ events: [AttackEvent], at now: Date) -> [AttackEvent
     events.filter { isRecent($0.observedAt, at: now) }
 }
 
-/// One record per IP; newest timestamp wins, with existing feed order breaking ties.
+/// One record per IP. Prefer a real source timestamp to a local-observation
+/// timestamp; otherwise the newest wins, with feed order breaking ties.
 private func newestFirst(_ events: [AttackEvent]) -> [AttackEvent] {
     var byIP: [String: AttackEvent] = [:]
     for event in events {
-        if let previous = byIP[event.ip], previous.observedAt >= event.observedAt { continue }
+        if let previous = byIP[event.ip] {
+            if !previous.isAppObserved && event.isAppObserved { continue }
+            if previous.isAppObserved == event.isAppObserved && previous.observedAt >= event.observedAt { continue }
+        }
         byIP[event.ip] = event
     }
     return byIP.values.sorted {
@@ -510,6 +516,50 @@ private func parseBlocklistZone(_ text: String, source: String, typeName: String
                                   detail: "", observedAt: observedAt))
     }
     return events
+}
+
+/// Stateless validation of the complete untimestamped feed (no sampling).
+private func parseIPList(_ text: String) -> Set<String> {
+    Set(text.split(whereSeparator: { $0.isNewline }).compactMap { validGlobalIP(String($0)) })
+}
+
+/// The undated feeds provide no actual attack time. Track only changes
+/// between successful snapshots, never reset unchanged IPs to "now".
+/// Persist the baseline across launches to prevent old IPs becoming new
+/// again after an app restart; only the most recent observation is retained.
+private struct UndatedFeedSnapshot: Codable {
+    let checkedAt: Date
+    let presentIPs: Set<String>
+    let newlyObserved: [String: Date]
+
+    func updating(with ips: Set<String>, at now: Date) -> UndatedFeedSnapshot {
+        var recent = newlyObserved.filter { ips.contains($0.key) && isRecent($0.value, at: now) }
+        if isRecent(checkedAt, at: now) {
+            for ip in ips.subtracting(presentIPs) { recent[ip] = now }
+        }
+        return UndatedFeedSnapshot(checkedAt: now, presentIPs: ips, newlyObserved: recent)
+    }
+}
+
+private func snapshotFileURL() -> URL? {
+    FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?.appendingPathComponent("hackmap-feed-observations-v1.json")
+}
+
+private func loadUndatedSnapshots() -> [String: UndatedFeedSnapshot] {
+    guard let url = snapshotFileURL(),
+          let data = try? Data(contentsOf: url),
+          let snapshots = try? JSONDecoder().decode([String: UndatedFeedSnapshot].self, from: data) else { return [:] }
+    return snapshots
+}
+
+private func saveUndatedSnapshots(_ snapshots: [String: UndatedFeedSnapshot]) {
+    guard let url = snapshotFileURL(), let data = try? JSONEncoder().encode(snapshots) else { return }
+    do {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+    } catch {
+        // An unavailable cache must not preclude fresh network data.
+    }
 }
 
 // MARK: - Country database (download + cache + binary search)
@@ -617,12 +667,13 @@ final class HackmapViewModel: ObservableObject {
     private var cachedCountryDB: CountryDB?
     private var countryDBResolved = false
 
-    // When the last load() attempt finished. Feed data itself is never
-    // cached (in memory only), so a cold app launch always fetches fresh;
-    // this timestamp only decides whether returning from the background
-    // should fetch immediately or can wait for the next timer tick.
+    // Cold app launches always fetch fresh. Only the undated feeds' prior
+    // IP membership and recent local-observation timestamps are persisted
+    // to avoid reporting unchanged IPs as newly observed after relaunch.
+    // This completion timestamp controls the foreground refresh interval.
     private var lastLoadFinishedAt: Date?
     private var timestampsByFeed: [String: [Date]] = [:]
+    private var undatedSnapshots = loadUndatedSnapshots()
 
     func pruneExpired(at now: Date) {
         events = recentEvents(events, at: now)
@@ -641,10 +692,7 @@ final class HackmapViewModel: ObservableObject {
     }
 
     var allFailed: Bool {
-        let dated = feedStatuses.filter { status in
-            feedDefs.contains { $0.name == status.name && $0.hasEventTimestamps }
-        }
-        return hasLoaded && !dated.isEmpty && dated.allSatisfy { !$0.ok }
+        hasLoaded && !feedStatuses.isEmpty && feedStatuses.allSatisfy { !$0.ok }
     }
 
     var countryRanking: [(String, Int)] {
@@ -701,25 +749,28 @@ final class HackmapViewModel: ObservableObject {
             let def: FeedDef
             let ok: Bool
             let events: [AttackEvent]
+            let undatedIPs: Set<String>?
         }
         let outcomes: [Outcome] = await withTaskGroup(of: Outcome.self) { group in
             for def in feedDefs {
                 group.addTask {
                     do {
                         let text = try await fetchText(def.url)
-                        let parsed: [AttackEvent]
                         if def.isFeodoCSV {
-                            parsed = parseFeodoCSV(text)
+                            return Outcome(def: def, ok: true, events: parseFeodoCSV(text), undatedIPs: nil)
                         } else if def.id == "blocklist_de" {
-                            parsed = parseBlocklistZone(text, source: def.name, typeName: def.typeName)
+                            return Outcome(def: def, ok: true,
+                                           events: parseBlocklistZone(text, source: def.name, typeName: def.typeName),
+                                           undatedIPs: nil)
                         } else {
-                            // A successful fetch is not evidence of a recent event.
-                            // These two feeds expose IPs without observation times.
-                            parsed = []
+                            let ips = parseIPList(text)
+                            // Ignore a malformed/empty response rather than treating
+                            // its next successful download as all-new IPs.
+                            guard !ips.isEmpty else { throw URLError(.cannotParseResponse) }
+                            return Outcome(def: def, ok: true, events: [], undatedIPs: ips)
                         }
-                        return Outcome(def: def, ok: true, events: parsed)
                     } catch {
-                        return Outcome(def: def, ok: false, events: [])
+                        return Outcome(def: def, ok: false, events: [], undatedIPs: nil)
                     }
                 }
             }
@@ -733,13 +784,26 @@ final class HackmapViewModel: ObservableObject {
         var candidates: [AttackEvent] = []
         var timestamps: [String: [Date]] = [:]
         var statuses: [FeedStatus] = []
+        var didUpdateSnapshots = false
         for def in feedDefs {
             guard let outcome = outcomes.first(where: { $0.def.id == def.id }) else { continue }
-            let recent = newestFirst(recentEvents(outcome.events, at: now))
+            var observed = outcome.events
+            if let ips = outcome.undatedIPs {
+                let snapshot = undatedSnapshots[def.id]?.updating(with: ips, at: now)
+                    ?? UndatedFeedSnapshot(checkedAt: now, presentIPs: ips, newlyObserved: [:])
+                undatedSnapshots[def.id] = snapshot
+                didUpdateSnapshots = true
+                observed = snapshot.newlyObserved.map { (ip, date) in
+                    AttackEvent(ip: ip, source: def.name, type: def.typeName,
+                                detail: "", observedAt: date, isAppObserved: true)
+                }
+            }
+            let recent = newestFirst(recentEvents(observed, at: now))
             timestamps[def.name] = recent.map(\.observedAt)
             statuses.append(FeedStatus(name: def.name, ok: outcome.ok, count: recent.count))
             candidates.append(contentsOf: recent)
         }
+        if didUpdateSnapshots { saveUndatedSnapshots(undatedSnapshots) }
         var merged = newestFirst(candidates)
 
         // Country resolution from the local range database (no per-IP API calls).
@@ -766,10 +830,7 @@ final class HackmapViewModel: ObservableObject {
 
         // If a refresh fails on every feed while previous data is on screen,
         // keep showing that data and only update the feed status card.
-        let anyFeedOK = statuses.contains {
-            status in
-            status.ok && feedDefs.contains { $0.name == status.name && $0.hasEventTimestamps }
-        }
+        let anyFeedOK = statuses.contains { $0.ok }
         if hasLoaded && !events.isEmpty && !anyFeedOK {
             feedStatuses = statuses
             pruneExpired(at: Date())
@@ -819,8 +880,8 @@ struct ContentView: View {
         // in the foreground. The task is keyed to scenePhase: it is cancelled
         // when the view disappears and does not run while the app is in the
         // background; it restarts when the app becomes active again.
-        // Feed data is kept in memory only (never cached to disk), so a cold
-        // launch always fetches fresh. When returning from the background,
+        // Event data is fetched fresh on a cold launch; the baseline for
+        // undated feeds alone is persisted. When returning from the background,
         // data whose last fetch is 60+ seconds old is refreshed immediately
         // instead of waiting for the next timer tick.
         // During a refresh the previous data stays on screen (see load()).
@@ -1072,7 +1133,7 @@ struct ContentView: View {
                     Spacer()
                     Text(feed.ok
                          ? (feedDefs.contains(where: { $0.name == feed.name && !$0.hasEventTimestamps })
-                            ? "時刻なし（対象外）" : "\(feed.count)件")
+                            ? "\(feed.count)件（アプリ観測）" : "\(feed.count)件")
                          : "取得失敗")
                         .font(.caption)
                         .foregroundStyle(secondary)
